@@ -8,7 +8,7 @@ import backtraceio.library.common.FileHelper;
 import backtraceio.library.interfaces.DatabaseRecordWriter;
 import backtraceio.library.logger.BacktraceLogger;
 import backtraceio.library.models.BacktraceData;
-import backtraceio.library.models.json.BacktraceReport;
+import backtraceio.library.models.json.PreparedReportSnapshot;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -153,14 +153,7 @@ public class BacktraceDatabaseRecord {
         // deserialize data - if deserialize fails, we receive invalid entry
         try {
             BacktraceLogger.d(LOG_TAG, "Deserialization diagnostic data");
-            BacktraceData diagnosticData = BacktraceSerializeHelper.fromJson(jsonData, BacktraceData.class);
-            // add report to diagnostic data
-            // we don't store report with diagnostic data in the same json
-            // because we have easier way to serialize and deserialize data
-            // and no problem/condition with serialization when BacktraceApi want to send
-            // diagnostic data to API
-            diagnosticData.report = BacktraceSerializeHelper.fromJson(jsonReport, BacktraceReport.class);
-            return diagnosticData;
+            return PreparedReportSnapshot.fromStorage(jsonData, jsonReport);
         } catch (Exception ex) {
             BacktraceLogger.e(LOG_TAG, "Exception occurs on deserialization of diagnostic data", ex);
             return null;

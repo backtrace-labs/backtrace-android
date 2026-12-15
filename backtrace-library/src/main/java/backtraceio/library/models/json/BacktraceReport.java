@@ -16,12 +16,38 @@ import java.util.UUID;
 /**
  * Captured application error
  */
-public class BacktraceReport {
+public class BacktraceReport implements Cloneable {
+
+    /** Keep subclass materialization and exception identity while isolating per-submission metadata. */
+    public final BacktraceReport copyForSubmission() {
+        try {
+            BacktraceReport copy = (BacktraceReport) super.clone();
+            copy.attributes = CollectionUtils.copyMap(attributes);
+            copy.attachmentPaths = CollectionUtils.copyList(attachmentPaths);
+            return copy;
+        } catch (CloneNotSupportedException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
 
     /**
      * Reference to the original exception. This field is internally used by the library.
      */
-    private final transient Throwable originalException;
+    private transient Throwable originalException;
+
+    // Called only on a detached report before it is exposed to the database or transport.
+    void restoreLiveMetadata(BacktraceReport source) {
+        originalException = source.originalException;
+        if (diagnosticStack != null) {
+            for (int i = 0; i < diagnosticStack.size(); i++) {
+                BacktraceStackFrame frame = diagnosticStack.get(i);
+                if (frame != null) {
+                    frame.sourceCodeFileName = source.diagnosticStack.get(i).sourceCodeFileName;
+                }
+            }
+        }
+    }
+
     /**
      * 16 bytes of randomness in human readable UUID format
      * server will reject request if uuid is already found

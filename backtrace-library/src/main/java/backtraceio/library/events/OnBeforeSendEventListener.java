@@ -2,15 +2,19 @@ package backtraceio.library.events;
 
 import backtraceio.library.models.BacktraceData;
 
-/**
- * Interface definition for a callback to be invoked before send report to Backtrace API
- */
+/** Customizes a diagnostic report before submission. */
 public interface OnBeforeSendEventListener {
     /**
-     * Event which will be executed before send report to Backtrace API
+     * With the built-in database or a store that opts into prepared reports, this runs before storage.
+     * Returning null drops the report.
+     * An accepted report is captured once for the initial send and subsequent retries.
+     * A legacy database retains its original callback order.
      *
-     * @param data data which will be send to Backtrace API
-     * @return data which should be send to Backtrace API
+     * <p>The diagnostic attributes and the source report's attributes are separate.
+     * To remove a value from both stored documents, remove it from both maps. Attachment paths refer to files.
+     *
+     * @param data the diagnostic report for this submission
+     * @return the report to submit, or null to drop it when using prepared storage
      */
     BacktraceData onEvent(BacktraceData data);
 }
