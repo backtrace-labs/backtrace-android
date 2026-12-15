@@ -91,6 +91,9 @@ jobs:
       - name: CI policy
         run: scripts/check_native_ci_policy.sh .github/workflows/test.yml
 
+      - name: Verify native-symbol publication guard
+        run: python3 scripts/test_verify_native_debug_symbols.py
+
       - name: Formatting
         run: ./gradlew spotlessCheck
 
@@ -329,12 +332,25 @@ jobs:
       - name: Build device-test artifacts
         run: ./gradlew assembleDebugAndroidTest assembleDebug
 
-      - name: Upload symbols.zip
+      - name: Verify full debug symbols
+        run: |
+          BT_LLVM_BIN="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 scripts/verify_native_debug_symbols.py \
+            --aar backtrace-library/build/outputs/aar/backtrace-library-debug.aar \
+            --symbols example-app/build/outputs/native-debug-symbols/debug/native-debug-symbols.zip \
+            --readelf "$BT_LLVM_BIN/llvm-readelf" \
+            --nm "$BT_LLVM_BIN/llvm-nm" \
+            --addr2line "$BT_LLVM_BIN/llvm-addr2line" \
+            --output example-app/build/outputs/native-debug-symbols/debug/native-debug-symbols.zip.manifest.json
+
+      - name: Upload debug symbols
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: native-debug-symbols.zip
-          path: example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip
-          if-no-files-found: ignore
+          name: native-debug-symbols-debug.zip
+          path: |
+            example-app/build/outputs/native-debug-symbols/debug/native-debug-symbols.zip
+            example-app/build/outputs/native-debug-symbols/debug/native-debug-symbols.zip.manifest.json
+          if-no-files-found: error
 
       - name: Upload example-app APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
