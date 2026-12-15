@@ -4,7 +4,9 @@ import backtraceio.library.enums.BacktraceBreadcrumbLevel;
 import backtraceio.library.enums.BacktraceBreadcrumbType;
 import backtraceio.library.logger.BacktraceLogger;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.UUID;
 import org.json.JSONObject;
 
 public class BacktraceBreadcrumbsLogManager {
@@ -30,7 +32,7 @@ public class BacktraceBreadcrumbsLogManager {
         this.backtraceQueueFileHelper = new BacktraceQueueFileHelper(breadcrumbLogPath, maxQueueFileSizeBytes);
     }
 
-    public boolean addBreadcrumb(
+    public synchronized boolean addBreadcrumb(
             String message,
             Map<String, Object> attributes,
             BacktraceBreadcrumbType type,
@@ -44,7 +46,7 @@ public class BacktraceBreadcrumbsLogManager {
         JSONObject breadcrumb = new JSONObject();
         try {
             breadcrumb.put("timestamp", time);
-            breadcrumb.put("id", breadcrumbId++);
+            breadcrumb.put("id", breadcrumbId);
             breadcrumb.put("level", level.toString());
             breadcrumb.put("type", type.toString());
             breadcrumb.put("message", message);
@@ -73,11 +75,18 @@ public class BacktraceBreadcrumbsLogManager {
         breadcrumbSerializedString.append(breadcrumb.toString().replace("\\n", ""));
         breadcrumbSerializedString.append("\n");
 
-        return backtraceQueueFileHelper.add(
-                breadcrumbSerializedString.toString().getBytes());
+        if (!backtraceQueueFileHelper.add(breadcrumbSerializedString.toString().getBytes(StandardCharsets.UTF_8))) {
+            return false;
+        }
+        ++breadcrumbId;
+        return true;
     }
 
-    public boolean clear() {
+    synchronized BreadcrumbSnapshot snapshot(String root, UUID reportId) throws IOException {
+        return backtraceQueueFileHelper.snapshot(breadcrumbId, root, reportId);
+    }
+
+    public synchronized boolean clear() {
         boolean success = backtraceQueueFileHelper.clear();
         if (success) {
             breadcrumbId = 0;
@@ -90,11 +99,11 @@ public class BacktraceBreadcrumbsLogManager {
      *
      * @param breadcrumbId
      */
-    public void setCurrentBreadcrumbId(long breadcrumbId) {
+    public synchronized void setCurrentBreadcrumbId(long breadcrumbId) {
         this.breadcrumbId = breadcrumbId;
     }
 
-    public long getCurrentBreadcrumbId() {
+    public synchronized long getCurrentBreadcrumbId() {
         return breadcrumbId;
     }
 }

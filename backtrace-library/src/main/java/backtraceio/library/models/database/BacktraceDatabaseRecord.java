@@ -2,6 +2,7 @@ package backtraceio.library.models.database;
 
 import android.content.Context;
 import backtraceio.gson.annotations.SerializedName;
+import backtraceio.library.breadcrumbs.BreadcrumbSnapshot;
 import backtraceio.library.common.BacktraceSerializeHelper;
 import backtraceio.library.common.BacktraceStringHelper;
 import backtraceio.library.common.FileHelper;
@@ -10,6 +11,7 @@ import backtraceio.library.logger.BacktraceLogger;
 import backtraceio.library.models.BacktraceData;
 import backtraceio.library.models.json.PreparedReportSnapshot;
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -20,7 +22,42 @@ public class BacktraceDatabaseRecord {
     /**
      * Path to database directory
      */
-    private final transient String path;
+    private transient String path;
+
+    private transient UUID storageId;
+    private transient volatile boolean retired;
+    private transient File storedRoot;
+    private transient int publishedBreadcrumbBytes;
+
+    /** Identity bound to the validated metadata file, independent of the public compatibility field. */
+    public UUID getStorageId() {
+        return storageId;
+    }
+
+    /** An old callback must not identify a new record that reuses a deleted record's UUID. */
+    public boolean identifies(BacktraceDatabaseRecord other) {
+        return this == other
+                || (!retired
+                        && storageId != null
+                        && storageId.equals(other.storageId)
+                        && recordPath != null
+                        && recordPath.equals(other.recordPath));
+    }
+
+    // Ownership is derived from the trusted database directory and metadata filename.
+    // No stored attachment path grants deletion authority.
+    @SerializedName("BreadcrumbSnapshotVersion")
+    private Integer breadcrumbSnapshotVersion;
+
+    @SerializedName("BreadcrumbSnapshotCursor")
+    private Long breadcrumbSnapshotCursor;
+
+    @SerializedName("BreadcrumbSnapshotSHA256")
+    private byte[] breadcrumbSnapshotChecksum;
+
+    public boolean ownsBreadcrumbSnapshot() {
+        return Integer.valueOf(1).equals(breadcrumbSnapshotVersion);
+    }
 
     /**
      * Id
@@ -31,7 +68,7 @@ public class BacktraceDatabaseRecord {
     /**
      * Check if current record is in use
      */
-    public transient boolean locked = false;
+    public transient volatile boolean locked = false;
 
     /**
      * record writer
@@ -69,6 +106,7 @@ public class BacktraceDatabaseRecord {
 
     public BacktraceDatabaseRecord(BacktraceData data, String path) {
         this.id = UUID.fromString(data.getUuid());
+        this.storageId = this.id;
         this.record = data;
         this.path = path;
         this.recordWriter = new BacktraceDatabaseRecordWriter(path);
@@ -77,6 +115,7 @@ public class BacktraceDatabaseRecord {
     public BacktraceDatabaseRecord(
             String id, String path, String recordPath, String diagnosticDataPath, String reportPath, long size) {
         this.id = UUID.fromString(id);
+        this.storageId = this.id;
         this.recordPath = recordPath;
         this.diagnosticDataPath = diagnosticDataPath;
         this.reportPath = reportPath;
@@ -95,12 +134,58 @@ public class BacktraceDatabaseRecord {
      */
     public static BacktraceDatabaseRecord readFromFile(File file) {
         BacktraceLogger.d(LOG_TAG, "Reading JSON from passed file");
-        String json = FileHelper.readFile(file);
-        if (BacktraceStringHelper.isNullOrEmpty(json)) {
-            BacktraceLogger.w(LOG_TAG, "JSON from passed file is null or empty");
+        try {
+            File directory = file.getAbsoluteFile().getParentFile();
+            if (!file.isFile() || !isDirectMember(directory, file)) {
+                return null;
+            }
+            String json = FileHelper.readFile(file);
+            if (BacktraceStringHelper.isNullOrEmpty(json)) {
+                return null;
+            }
+            BacktraceDatabaseRecord restored = BacktraceSerializeHelper.fromJson(json, BacktraceDatabaseRecord.class);
+            if (restored == null
+                    || restored.id == null
+                    || restored.size < 0
+                    || !file.getName().equals(restored.id + "-record.json")) {
+                return null;
+            }
+            // The metadata file establishes the trusted directory and UUID.
+            // Bind all sidecars there, even if Android now exposes that directory under another absolute path.
+            if (restored.recordPath == null || restored.diagnosticDataPath == null || restored.reportPath == null) {
+                return null;
+            }
+            File previousDirectory = new File(restored.recordPath).getParentFile();
+            if (previousDirectory != null
+                    && previousDirectory.isAbsolute()
+                    && previousDirectory.equals(new File(restored.diagnosticDataPath).getParentFile())
+                    && previousDirectory.equals(new File(restored.reportPath).getParentFile())) {
+                // Used only to recognize the original spelling of an SDK-owned attachment.
+                restored.storedRoot = previousDirectory;
+            }
+            restored.recordPath = restored.bindMember(directory, "record", restored.recordPath);
+            restored.diagnosticDataPath = restored.bindMember(directory, "attachment", restored.diagnosticDataPath);
+            restored.reportPath = restored.bindMember(directory, "report", restored.reportPath);
+            restored.path = directory.getAbsolutePath();
+            restored.storageId = restored.id;
+            return restored;
+        } catch (IOException | RuntimeException invalid) {
+            BacktraceLogger.w(LOG_TAG, "Invalid record metadata");
             return null;
         }
-        return BacktraceSerializeHelper.fromJson(json, BacktraceDatabaseRecord.class);
+    }
+
+    private static boolean isDirectMember(File directory, File file) throws IOException {
+        return directory != null
+                && file.getCanonicalFile().equals(new File(directory.getCanonicalFile(), file.getName()));
+    }
+
+    private String bindMember(File directory, String kind, String stored) throws IOException {
+        File expected = new File(directory, id + "-" + kind + ".json");
+        if (!expected.getName().equals(new File(stored).getName()) || !isDirectMember(directory, expected)) {
+            throw new IOException("Invalid record member");
+        }
+        return expected.getAbsolutePath();
     }
 
     public String getRecordPath() {
@@ -153,7 +238,34 @@ public class BacktraceDatabaseRecord {
         // deserialize data - if deserialize fails, we receive invalid entry
         try {
             BacktraceLogger.d(LOG_TAG, "Deserialization diagnostic data");
-            return PreparedReportSnapshot.fromStorage(jsonData, jsonReport);
+            BacktraceData data = PreparedReportSnapshot.fromStorage(jsonData, jsonReport);
+            if (data == null || data.getReport() == null) {
+                return null;
+            }
+            if (ownsBreadcrumbSnapshot()) {
+                if (storageId == null
+                        || !storageId.toString().equals(data.getUuid())
+                        || !storageId.equals(data.getReport().uuid)) {
+                    return null;
+                }
+                BreadcrumbSnapshot.validateForRetry(
+                        data,
+                        new File(path),
+                        storageId,
+                        breadcrumbSnapshotChecksum,
+                        breadcrumbSnapshotCursor,
+                        storedRoot);
+            } else if (path != null) {
+                // A legacy record may reference the shared live queue.
+                // Never adopt an unowned per-report snapshot (or an unrecognized version) as an ordinary attachment.
+                boolean legacy = breadcrumbSnapshotVersion == null || breadcrumbSnapshotVersion == 0;
+                if (!legacy
+                        || BreadcrumbSnapshot.restoreLegacyReference(
+                                data.getAttachmentPaths(), new File(path), storedRoot)) {
+                    BreadcrumbSnapshot.selectAfterFilter(data, null, true);
+                }
+            }
+            return data;
         } catch (Exception ex) {
             BacktraceLogger.e(LOG_TAG, "Exception occurs on deserialization of diagnostic data", ex);
             return null;
@@ -166,24 +278,49 @@ public class BacktraceDatabaseRecord {
      * @return is saving successful
      */
     public boolean save() {
+        if (retired || storageId == null || !storageId.equals(id) || record == null) {
+            return false;
+        }
         String previousRecordPath = this.recordPath;
         try {
             BacktraceLogger.d(LOG_TAG, "Trying saving data to internal app storage");
-            this.diagnosticDataPath = save(record, String.format("%s-attachment", id));
+            if (recordPath == null
+                    && (new File(path, storageId + "-record.json").exists()
+                            || new File(path, storageId + "-attachment.json").exists()
+                            || new File(path, storageId + "-report.json").exists())) {
+                return false;
+            }
+            if (!ownsBreadcrumbSnapshot() && record.pendingBreadcrumbs != null) {
+                try {
+                    record.pendingBreadcrumbs.publish(new File(path), storageId);
+                    breadcrumbSnapshotVersion = 1;
+                    breadcrumbSnapshotCursor = record.pendingBreadcrumbs.getCursor();
+                    breadcrumbSnapshotChecksum = record.pendingBreadcrumbs.checksum();
+                    publishedBreadcrumbBytes = record.pendingBreadcrumbs.size();
+                } catch (IOException | SecurityException unavailable) {
+                    record.pendingBreadcrumbs.unavailable(record);
+                }
+            }
+            size = publishedBreadcrumbBytes;
+            this.diagnosticDataPath = save(record, String.format("%s-attachment", storageId));
             if (this.diagnosticDataPath.isEmpty()) {
                 return false;
             }
-            this.reportPath = save(record.getReport(), String.format("%s-report", id));
+            this.reportPath = save(record.getReport(), String.format("%s-report", storageId));
             if (this.reportPath.isEmpty()) {
                 return false;
             }
 
-            this.recordPath = new File(this.path, String.format("%s-record.json", this.id)).getAbsolutePath();
+            this.recordPath = new File(this.path, String.format("%s-record.json", storageId)).getAbsolutePath();
 
-            String json = BacktraceSerializeHelper.toJson(this);
-            byte[] file = json.getBytes(StandardCharsets.UTF_8);
-            this.size += file.length;
-            recordWriter.write(this, String.format("%s-record", this.id));
+            // The metadata stores its own size. Include the final decimal field width.
+            long payloadSize = size;
+            long measured;
+            do {
+                measured = size;
+                size = payloadSize + BacktraceSerializeHelper.toJson(this).getBytes(StandardCharsets.UTF_8).length;
+            } while (size != measured);
+            recordWriter.write(this, String.format("%s-record", storageId));
             return true;
         } catch (Exception ex) {
             // The expected metadata path was needed for serialization.
@@ -223,17 +360,27 @@ public class BacktraceDatabaseRecord {
      * @return is record valid
      */
     public boolean valid() {
-        return FileHelper.isFileExists(this.diagnosticDataPath) && FileHelper.isFileExists(this.reportPath);
+        return diagnosticDataPath != null
+                && reportPath != null
+                && new File(diagnosticDataPath).isFile()
+                && new File(reportPath).isFile();
     }
 
     /**
      * Delete all record files
      */
     public void delete() {
+        if (retired) {
+            return;
+        }
+        retired = true;
         BacktraceLogger.d(LOG_TAG, "Trying delete files from database");
         delete(this.reportPath);
         delete(this.diagnosticDataPath);
         delete(this.recordPath);
+        if (ownsBreadcrumbSnapshot() && path != null) {
+            BreadcrumbSnapshot.discard(new File(path), storageId);
+        }
     }
 
     /**
@@ -243,7 +390,7 @@ public class BacktraceDatabaseRecord {
      */
     private void delete(String path) {
         try {
-            if (FileHelper.isFileExists(path)) {
+            if (path != null && !path.isEmpty() && new File(path).isFile()) {
                 BacktraceLogger.d(LOG_TAG, "Passed path exist, trying delete file on database record");
                 new File(path).delete();
             }
@@ -255,8 +402,8 @@ public class BacktraceDatabaseRecord {
     public boolean close() {
         BacktraceLogger.d(LOG_TAG, "Trying unlock database record");
         try {
-            this.locked = false;
             this.record = null;
+            this.locked = false;
             BacktraceLogger.d(LOG_TAG, "Record unlocked");
             return true;
         } catch (Exception e) {

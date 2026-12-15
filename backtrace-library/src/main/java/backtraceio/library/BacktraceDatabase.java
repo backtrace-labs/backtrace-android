@@ -10,7 +10,6 @@ import backtraceio.library.common.TypeHelper;
 import backtraceio.library.common.serialization.DebugHelper;
 import backtraceio.library.enums.UnwindingMode;
 import backtraceio.library.enums.database.RetryBehavior;
-import backtraceio.library.events.OnServerResponseEventListener;
 import backtraceio.library.interfaces.Api;
 import backtraceio.library.interfaces.Breadcrumbs;
 import backtraceio.library.interfaces.DatabaseContext;
@@ -38,13 +37,14 @@ import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Backtrace Database
  */
 public class BacktraceDatabase implements PreparedDatabase {
 
-    private static Timer _timer;
+    private Timer retryTimer;
     private final transient String LOG_TAG = BacktraceDatabase.class.getSimpleName();
     private Api BacktraceApi;
     private Context _applicationContext;
@@ -391,7 +391,7 @@ public class BacktraceDatabase implements PreparedDatabase {
         return true;
     }
 
-    public void start() {
+    public synchronized void start() {
         if (databaseSettings == null) {
             return;
         }
@@ -422,8 +422,11 @@ public class BacktraceDatabase implements PreparedDatabase {
     }
 
     private void setupTimer() {
-        _timer = new Timer();
-        _timer.schedule(
+        if (retryTimer != null) {
+            return;
+        }
+        retryTimer = new Timer();
+        retryTimer.schedule(
                 new TimerTask() {
                     @Override
                     public void run() {
@@ -453,20 +456,14 @@ public class BacktraceDatabase implements PreparedDatabase {
                                     delete(record);
                                 } else {
                                     final BacktraceDatabaseRecord currentRecord = record;
-                                    BacktraceApi.send(backtraceData, new OnServerResponseEventListener() {
-                                        @Override
-                                        public void onEvent(BacktraceResult backtraceResult) {
-                                            if (backtraceResult.status == BacktraceResultStatus.Ok) {
-                                                BacktraceLogger.d(LOG_TAG, "Backtrace DB Timer - deleting record");
-                                                delete(currentRecord);
-                                            } else {
-                                                BacktraceLogger.d(LOG_TAG, "Backtrace DB Timer - closing record");
-                                                currentRecord.close();
-                                                backtraceDatabaseContext
-                                                        .incrementBatchRetry(); // If we are not able to send single
-                                                // record we are moving all reports to
-                                                // next batch
-                                            }
+                                    AtomicBoolean completed = new AtomicBoolean();
+                                    BacktraceApi.send(backtraceData, result -> {
+                                        if (!completed.compareAndSet(false, true)) {
+                                            return;
+                                        }
+                                        try {
+                                            finishRetry(currentRecord, result);
+                                        } finally {
                                             threadWaiter.countDown();
                                         }
                                     });
@@ -492,6 +489,20 @@ public class BacktraceDatabase implements PreparedDatabase {
                 databaseSettings.getRetryInterval() * 1000L);
     }
 
+    private void finishRetry(BacktraceDatabaseRecord record, BacktraceResult result) {
+        if (result != null && result.status == BacktraceResultStatus.Ok) {
+            delete(record);
+            return;
+        }
+        synchronized (backtraceDatabaseContext) {
+            // A delayed failure must not advance a replacement admitted after an explicit clear.
+            if (backtraceDatabaseContext.contains(record)) {
+                record.close();
+                backtraceDatabaseContext.incrementBatchRetry();
+            }
+        }
+    }
+
     public void flush() {
         if (this.BacktraceApi == null) {
             throw new IllegalArgumentException("BacktraceApi is required " + "if you want to use Flush method");
@@ -500,9 +511,12 @@ public class BacktraceDatabase implements PreparedDatabase {
         BacktraceDatabaseRecord record = backtraceDatabaseContext.first();
         while (record != null) {
             BacktraceData backtraceData = record.getBacktraceData();
-            this.delete(record);
             if (backtraceData != null) {
-                BacktraceApi.send(backtraceData, null);
+                // Keep owned files alive until the asynchronous transport has finished reading them.
+                final BacktraceDatabaseRecord pending = record;
+                BacktraceApi.send(backtraceData, ignored -> delete(pending));
+            } else {
+                delete(record);
             }
             record = backtraceDatabaseContext.first();
         }
@@ -512,7 +526,7 @@ public class BacktraceDatabase implements PreparedDatabase {
         this.BacktraceApi = backtraceApi;
     }
 
-    public void clear() {
+    public synchronized void clear() {
         if (backtraceDatabaseContext != null) {
             backtraceDatabaseContext.clear();
         }
@@ -554,10 +568,25 @@ public class BacktraceDatabase implements PreparedDatabase {
 
     @Override
     public synchronized BacktraceDatabaseRecord addPrepared(BacktraceData prepared) {
-        if (!_enable || prepared == null || prepared.getReport() == null || !validateDatabaseSize()) {
+        if (!_enable || prepared == null || prepared.getReport() == null) {
             return null;
         }
-        return backtraceDatabaseContext.add(prepared);
+        long limit = databaseSettings.getMaxDatabaseSize();
+        if (limit > 0 && prepared.pendingBreadcrumbs != null && prepared.pendingBreadcrumbs.size() >= limit) {
+            prepared.pendingBreadcrumbs.unavailable(prepared);
+        }
+        while (true) {
+            BacktraceDatabaseRecord record = backtraceDatabaseContext.add(prepared);
+            if (record == null || ((limit <= 0 || record.getSize() <= limit) && validateDatabaseSize())) {
+                return record;
+            }
+            backtraceDatabaseContext.delete(record);
+            if (prepared.pendingBreadcrumbs == null) {
+                return null;
+            }
+            // The complete capture did not fit. Admit the report once more without its optional log.
+            prepared.pendingBreadcrumbs.unavailable(prepared);
+        }
     }
 
     public Iterable<BacktraceDatabaseRecord> get() {
@@ -610,8 +639,8 @@ public class BacktraceDatabase implements PreparedDatabase {
                 continue;
             }
             backtraceDatabaseContext.add(record);
-            validateDatabaseSize();
             record.close();
+            validateDatabaseSize();
         }
     }
 
@@ -624,28 +653,13 @@ public class BacktraceDatabase implements PreparedDatabase {
      * @return is database size valid
      */
     private boolean validateDatabaseSize() {
-        // Check how many records are stored in database
-        // Remove in case when we want to store one more than expected number
-        // If record count == 0 then we ignore this condition
-        if (backtraceDatabaseContext.count() + 1 > databaseSettings.getMaxRecordCount()
-                && databaseSettings.getMaxRecordCount() != 0) {
+        int countLimit = databaseSettings.getMaxRecordCount();
+        long sizeLimit = databaseSettings.getMaxDatabaseSize();
+        while ((countLimit > 0 && backtraceDatabaseContext.count() > countLimit)
+                || (sizeLimit > 0 && backtraceDatabaseContext.getDatabaseSize() > sizeLimit)) {
             if (!backtraceDatabaseContext.removeOldestRecord()) {
-                BacktraceLogger.e(LOG_TAG, "Can't remove last record. Database size is invalid");
                 return false;
             }
-        }
-
-        if (databaseSettings.getMaxDatabaseSize() != 0
-                && backtraceDatabaseContext.getDatabaseSize() > databaseSettings.getMaxDatabaseSize()) {
-            int deletePolicyRetry = 5;
-            while (backtraceDatabaseContext.getDatabaseSize() > databaseSettings.getMaxDatabaseSize()) {
-                backtraceDatabaseContext.removeOldestRecord();
-                deletePolicyRetry--; // avoid infinity loop
-                if (deletePolicyRetry == 0) {
-                    break;
-                }
-            }
-            return deletePolicyRetry != 0;
         }
         return true;
     }

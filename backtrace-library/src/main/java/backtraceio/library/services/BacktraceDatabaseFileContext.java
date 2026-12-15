@@ -1,32 +1,32 @@
 package backtraceio.library.services;
 
-import backtraceio.library.common.FileHelper;
+import backtraceio.library.breadcrumbs.BreadcrumbSnapshot;
 import backtraceio.library.interfaces.DatabaseFileContext;
 import backtraceio.library.logger.BacktraceLogger;
 import backtraceio.library.models.database.BacktraceDatabaseRecord;
 import java.io.File;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 public class BacktraceDatabaseFileContext implements DatabaseFileContext {
 
     private static final transient String LOG_TAG = BacktraceDatabaseFileContext.class.getSimpleName();
 
-    private final String _databasePath;
     private final long _maxDatabaseSize;
     private final int _maxRecordNumber;
     private final File _databaseDirectory;
-    private final String recordFilterRegex = ".*-record.json";
-    private final String _crashpadDatabasePathPrefix = "crashpad";
+    private static final Pattern PENDING_MEMBER = Pattern.compile("bt-record-write--?[0-9]+\\.tmp");
+    private static final Pattern RECORD_MEMBER = Pattern.compile(
+            "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(report|record|attachment)\\.json");
 
     public BacktraceDatabaseFileContext(String databasePath, long maxDatabaseSize, int maxRecordNumber) {
-        _databasePath = databasePath;
         _maxDatabaseSize = maxDatabaseSize;
         _maxRecordNumber = maxRecordNumber;
-        _databaseDirectory = new File(_databasePath);
+        _databaseDirectory = new File(databasePath);
     }
 
     /**
@@ -49,13 +49,16 @@ public class BacktraceDatabaseFileContext implements DatabaseFileContext {
      */
     public Iterable<File> getRecords() {
         BacktraceLogger.d(LOG_TAG, "Getting files from file context");
-        final Pattern p = Pattern.compile(this.recordFilterRegex);
-        File[] pagesTemplates =
-                this._databaseDirectory.listFiles(f -> p.matcher(f.getName()).matches());
+        File[] pagesTemplates = this._databaseDirectory.listFiles(BacktraceDatabaseFileContext::isMetadataFile);
         if (pagesTemplates == null) {
             return Collections.emptyList();
         }
         return Arrays.asList(pagesTemplates);
+    }
+
+    private static boolean isMetadataFile(File file) {
+        String name = file.getName();
+        return name.endsWith("-record.json") && RECORD_MEMBER.matcher(name).matches() && file.isFile();
     }
 
     /**
@@ -71,14 +74,22 @@ public class BacktraceDatabaseFileContext implements DatabaseFileContext {
         long totalRecordFiles = 0;
 
         for (File file : files) {
-            if (file.getName().matches(this.recordFilterRegex)) {
+            if (isMetadataFile(file)) {
                 totalRecordFiles++;
                 if (_maxRecordNumber != 0 && _maxRecordNumber < totalRecordFiles) {
                     BacktraceLogger.w(LOG_TAG, "Total number of records is bigger than allowed");
                     return false;
                 }
             }
-            size += file.length();
+            if (BreadcrumbSnapshot.DIRECTORY.equals(file.getName())) {
+                long snapshots = BreadcrumbSnapshot.storageBytes(_databaseDirectory);
+                if (snapshots > Long.MAX_VALUE - size) {
+                    return false;
+                }
+                size += snapshots;
+            } else if (file.isFile()) {
+                size += file.length();
+            }
             if (_maxDatabaseSize != 0 && size > _maxDatabaseSize) { // if _maxDatabaseSize == 0, size is unlimited
                 BacktraceLogger.w(LOG_TAG, "Database size is bigger than allowed");
                 return false;
@@ -94,49 +105,26 @@ public class BacktraceDatabaseFileContext implements DatabaseFileContext {
      */
     public void removeOrphaned(Iterable<BacktraceDatabaseRecord> existingRecords) {
         BacktraceLogger.d(LOG_TAG, "Removing orphaned files from file context");
-        List<String> recordStringIds = new ArrayList<>();
-
+        Set<UUID> records = new HashSet<>();
+        Set<UUID> snapshots = new HashSet<>();
         for (BacktraceDatabaseRecord record : existingRecords) {
-            recordStringIds.add(record.id.toString());
+            records.add(record.getStorageId());
+            if (record.ownsBreadcrumbSnapshot()) {
+                snapshots.add(record.getStorageId());
+            }
         }
-
-        Iterable<File> files = this.getAll();
-        for (File file : files) {
-            if (file.isDirectory() && file.getName().endsWith(this._crashpadDatabasePathPrefix)) {
-                continue;
-            }
-            String extension = FileHelper.getFileExtension(file);
-            if (!extension.equals("json")) {
-                BacktraceLogger.d(LOG_TAG, "Deleting file - it is not a JSON file");
-                file.delete();
-                continue;
-            }
-
-            int fileNameIndex = file.getName().lastIndexOf('-');
-
-            if (fileNameIndex == -1) {
-                BacktraceLogger.d(LOG_TAG, "Deleting file - name is incorrect");
-                file.delete();
-                continue;
-            }
-
-            String fileUuid = file.getName().substring(0, fileNameIndex);
-
-            if (!recordStringIds.contains(fileUuid)) {
-                BacktraceLogger.d(LOG_TAG, "Deleting file - file id is not in existing collection");
+        for (File file : getAll()) {
+            java.util.regex.Matcher member = RECORD_MEMBER.matcher(file.getName());
+            boolean retired = member.matches() && !records.contains(UUID.fromString(member.group(1)));
+            if (file.isFile()
+                    && (retired || PENDING_MEMBER.matcher(file.getName()).matches())) {
                 file.delete();
             }
         }
+        BreadcrumbSnapshot.recover(_databaseDirectory, snapshots);
     }
 
-    /**
-     * Remove all files from database directory
-     */
     public void clear() {
-        BacktraceLogger.d(LOG_TAG, "Removing all files from database file context");
-        Iterable<File> files = this.getAll();
-        for (File file : files) {
-            file.delete();
-        }
+        removeOrphaned(Collections.emptyList());
     }
 }

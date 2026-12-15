@@ -1,6 +1,8 @@
 package backtraceio.library.database;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -8,7 +10,6 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import backtraceio.library.BacktraceClient;
 import backtraceio.library.BacktraceCredentials;
 import backtraceio.library.BacktraceDatabase;
-import backtraceio.library.events.RequestHandler;
 import backtraceio.library.models.BacktraceData;
 import backtraceio.library.models.BacktraceResult;
 import backtraceio.library.models.database.BacktraceDatabaseRecord;
@@ -17,19 +18,25 @@ import backtraceio.library.models.json.BacktraceReport;
 import java.io.File;
 import java.io.FileFilter;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import net.jodah.concurrentunit.Waiter;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class BacktraceDatabaseTest {
+    @Rule
+    public TemporaryFolder files = new TemporaryFolder(
+            InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir());
+
     private Context context;
     private String dbPath;
     private BacktraceDatabase database;
@@ -40,7 +47,7 @@ public class BacktraceDatabaseTest {
     @Before
     public void setUp() {
         this.context = InstrumentationRegistry.getInstrumentation().getContext();
-        this.dbPath = this.context.getFilesDir().getAbsolutePath();
+        this.dbPath = files.getRoot().getAbsolutePath();
         this.database = new BacktraceDatabase(this.context, dbPath);
         this.credentials = new BacktraceCredentials("https://test.sp.backtrace.io", "1231231231231");
         this.client = new BacktraceClient(this.context, this.credentials);
@@ -150,10 +157,8 @@ public class BacktraceDatabaseTest {
         assertEquals(0, database.getDatabaseSize());
         assertEquals(0, database.count());
 
-        BacktraceReport report = new BacktraceReport(testMessage);
-
-        database.add(report, null);
-        database.add(report, null);
+        assertNotNull(database.add(new BacktraceReport("first"), null));
+        assertNotNull(database.add(new BacktraceReport("second"), null));
         assertEquals(2, database.count());
 
         database.clear();
@@ -169,11 +174,18 @@ public class BacktraceDatabaseTest {
     }
 
     @Test
-    public void flushDatabase() {
+    public void flushDatabase() throws InterruptedException {
 
         // GIVEN
-        final Waiter waiter = new Waiter();
-        BacktraceCredentials credentials = new BacktraceCredentials("https://example-endpoint.com/", "");
+        final CountDownLatch retired = new CountDownLatch(3);
+        database = new BacktraceDatabase(context, dbPath) {
+            @Override
+            public void delete(BacktraceDatabaseRecord record) {
+                super.delete(record);
+                retired.countDown();
+            }
+        };
+        BacktraceCredentials credentials = new BacktraceCredentials("http://127.0.0.1:1/json");
         BacktraceClient backtraceClient = new BacktraceClient(context, credentials, this.database);
 
         BacktraceReport report = new BacktraceReport(testMessage);
@@ -184,14 +196,10 @@ public class BacktraceDatabaseTest {
         BacktraceDatabaseRecord record2 = database.add(report2, null);
         BacktraceDatabaseRecord record3 = database.add(report3, null);
 
-        final List<Integer> requestsCounter = new ArrayList<>();
-        backtraceClient.setOnRequestHandler(new RequestHandler() {
-            @Override
-            public BacktraceResult onRequest(BacktraceData data) {
-                requestsCounter.add(1);
-                waiter.resume();
-                return null;
-            }
+        final AtomicInteger requests = new AtomicInteger();
+        backtraceClient.setOnRequestHandler(data -> {
+            requests.incrementAndGet();
+            return new BacktraceResult();
         });
 
         record.close();
@@ -202,13 +210,8 @@ public class BacktraceDatabaseTest {
         database.flush();
 
         // THEN
-        try {
-            waiter.await(2000, 3);
-        } catch (Exception e) {
-            e.printStackTrace();
-            waiter.fail(e);
-        }
-        assertEquals(3, requestsCounter.size());
+        assertTrue("Timed out waiting for flushed records to retire", retired.await(10, TimeUnit.SECONDS));
+        assertEquals(3, requests.get());
         assertEquals(0, database.count());
     }
 

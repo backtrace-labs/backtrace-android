@@ -94,6 +94,8 @@ public class BacktraceData {
     /**
      * Current BacktraceReport
      */
+    public transient backtraceio.library.breadcrumbs.BreadcrumbSnapshot pendingBreadcrumbs;
+
     public transient BacktraceReport report; // TODO: verify if we need it
 
     /**

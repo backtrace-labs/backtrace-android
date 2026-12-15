@@ -113,7 +113,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      * @return new instance of DatabaseRecord
      * @throws NullPointerException if backtraceData is null
      */
-    public BacktraceDatabaseRecord add(BacktraceData backtraceData) throws NullPointerException {
+    public synchronized BacktraceDatabaseRecord add(BacktraceData backtraceData) throws NullPointerException {
         BacktraceLogger.d(LOG_TAG, "Adding new record to database context");
         if (backtraceData == null) {
             BacktraceLogger.e(LOG_TAG, "BacktraceData is null");
@@ -134,7 +134,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      * @param backtraceDatabaseRecord database record
      * @return database record
      */
-    public BacktraceDatabaseRecord add(BacktraceDatabaseRecord backtraceDatabaseRecord) {
+    public synchronized BacktraceDatabaseRecord add(BacktraceDatabaseRecord backtraceDatabaseRecord) {
         BacktraceLogger.d(LOG_TAG, "Adding new record to database context");
         if (backtraceDatabaseRecord == null) {
             BacktraceLogger.e(LOG_TAG, "Backtrace database record is null");
@@ -153,7 +153,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      *
      * @return first Backtrace database record
      */
-    public BacktraceDatabaseRecord first() {
+    public synchronized BacktraceDatabaseRecord first() {
         return retryOrder == RetryOrder.Queue ? getFirstRecord() : getLastRecord();
     }
 
@@ -163,7 +163,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      *
      * @return last Backtrace database record
      */
-    public BacktraceDatabaseRecord last() {
+    public synchronized BacktraceDatabaseRecord last() {
         return this.retryOrder == RetryOrder.Queue ? getLastRecord() : getFirstRecord();
     }
 
@@ -172,7 +172,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      *
      * @return all existing database records
      */
-    public Iterable<BacktraceDatabaseRecord> get() {
+    public synchronized Iterable<BacktraceDatabaseRecord> get() {
         List<BacktraceDatabaseRecord> allRecords = new ArrayList<>();
         for (Map.Entry<Integer, Queue<BacktraceDatabaseRecord>> entry : batchRetry.entrySet()) {
             allRecords.addAll(entry.getValue());
@@ -194,7 +194,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      *
      * @param record Database record to delete
      */
-    public boolean delete(BacktraceDatabaseRecord record) {
+    public synchronized boolean delete(BacktraceDatabaseRecord record) {
         if (record == null) {
             return false;
         }
@@ -209,7 +209,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
             Iterator<BacktraceDatabaseRecord> iterator = records.iterator();
             while (iterator.hasNext()) {
                 BacktraceDatabaseRecord databaseRecord = iterator.next();
-                if (databaseRecord == null || !record.id.equals(databaseRecord.id)) {
+                if (databaseRecord == null || !record.identifies(databaseRecord)) {
                     continue;
                 }
 
@@ -236,7 +236,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      * @param record database record
      * @return is record passed as argument is in the database
      */
-    public boolean contains(BacktraceDatabaseRecord record) {
+    public synchronized boolean contains(BacktraceDatabaseRecord record) {
         if (record == null) {
             throw new NullPointerException("BacktraceDatabaseRecord");
         }
@@ -244,7 +244,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
             Queue<BacktraceDatabaseRecord> records = entry.getValue();
 
             for (BacktraceDatabaseRecord databaseRecord : records) {
-                if (databaseRecord != null && databaseRecord.id.equals(record.id)) {
+                if (databaseRecord != null && record.identifies(databaseRecord)) {
                     return true;
                 }
             }
@@ -273,7 +273,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
     /**
      * Delete all records from database
      */
-    public void clear() {
+    public synchronized void clear() {
         BacktraceLogger.d(LOG_TAG, "Deleting all records from database context");
         for (Map.Entry<Integer, Queue<BacktraceDatabaseRecord>> entry : this.batchRetry.entrySet()) {
             Queue<BacktraceDatabaseRecord> records = entry.getValue();
@@ -296,7 +296,7 @@ public class BacktraceDatabaseContext implements DatabaseContext {
      *
      * @return is deletion was successful
      */
-    public boolean removeOldestRecord() {
+    public synchronized boolean removeOldestRecord() {
         BacktraceLogger.d(LOG_TAG, "Removing oldest record from database context");
         BacktraceDatabaseRecord record = this.first();
 
@@ -307,58 +307,26 @@ public class BacktraceDatabaseContext implements DatabaseContext {
         return delete(record);
     }
 
-    /**
-     * Increment each batch
-     */
-    private void incrementBatches() {
-        // Move batches forward: batch i -> batch i+1
-        // Iterate in reverse to avoid overwriting data before moving it
-        for (int i = this._retryNumber - 2; i >= 0; i--) {
-            Queue<BacktraceDatabaseRecord> currentBatch = this.batchRetry.get(i);
-
-            // Ensure we have a valid queue (shouldn't be null, but handle it safely)
-            if (currentBatch == null) {
-                currentBatch = new ConcurrentLinkedQueue<>();
-            }
-
-            // Store reference to the batch we're moving
-            Queue<BacktraceDatabaseRecord> batchToMove = currentBatch;
-
-            // Clear batch at position i and replace with new empty queue
-            this.batchRetry.put(i, new ConcurrentLinkedQueue<>());
-
-            // Move the batch to the next position (overwriting whatever was there)
-            this.batchRetry.put(i + 1, batchToMove);
-        }
-    }
-
-    /**
-     * Remove last batch
-     */
-    private void removeMaxRetries() {
-        Queue<BacktraceDatabaseRecord> currentBatch =
-                this.batchRetry.put(_retryNumber - 1, new ConcurrentLinkedQueue<>());
-
-        if (currentBatch == null) {
-            this.batchRetry.put(_retryNumber - 1, new ConcurrentLinkedQueue<>());
-            return;
-        }
-
-        for (BacktraceDatabaseRecord record : currentBatch) {
-            if (record.valid()) {
-                record.delete();
-                this.totalRecords.decrementAndGet();
-                totalSize.addAndGet(-record.getSize());
+    /** Advance retryable records once. In-flight transports retain ownership until completion. */
+    public synchronized void incrementBatchRetry() {
+        for (int batch = _retryNumber - 1; batch >= 0; --batch) {
+            Queue<BacktraceDatabaseRecord> records = batchRetry.get(batch);
+            Iterator<BacktraceDatabaseRecord> it = records.iterator();
+            while (it.hasNext()) {
+                BacktraceDatabaseRecord record = it.next();
+                if (record.locked) {
+                    continue;
+                }
+                it.remove();
+                if (batch + 1 < _retryNumber) {
+                    batchRetry.get(batch + 1).add(record);
+                } else {
+                    record.delete();
+                    totalRecords.decrementAndGet();
+                    totalSize.addAndGet(-record.getSize());
+                }
             }
         }
-    }
-
-    /**
-     * Increment retry time for current record
-     */
-    public void incrementBatchRetry() {
-        removeMaxRetries();
-        incrementBatches();
     }
 
     /**

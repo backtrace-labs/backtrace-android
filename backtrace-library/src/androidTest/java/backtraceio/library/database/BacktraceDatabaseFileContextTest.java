@@ -19,11 +19,17 @@ import java.util.ArrayList;
 import java.util.List;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class BacktraceDatabaseFileContextTest {
+    @Rule
+    public TemporaryFolder files = new TemporaryFolder(
+            InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir());
+
     private Context context;
     private String dbPath;
     private BacktraceDatabaseContext databaseContext;
@@ -34,7 +40,7 @@ public class BacktraceDatabaseFileContextTest {
     @Before
     public void setUp() {
         this.context = InstrumentationRegistry.getInstrumentation().getContext();
-        this.dbPath = this.context.getFilesDir().getAbsolutePath();
+        this.dbPath = files.getRoot().getAbsolutePath();
         this.databaseSettings = new BacktraceDatabaseSettings(this.dbPath, RetryOrder.Queue);
         this.databaseContext = new BacktraceDatabaseContext(this.databaseSettings);
         this.databaseFileContext = new BacktraceDatabaseFileContext(
