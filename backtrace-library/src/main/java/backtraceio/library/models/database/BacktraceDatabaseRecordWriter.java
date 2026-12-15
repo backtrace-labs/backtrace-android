@@ -36,7 +36,9 @@ public class BacktraceDatabaseRecordWriter implements DatabaseRecordWriter {
     public String write(byte[] data, String prefix) throws IOException {
         File directory = new File(this._destinationPath);
         File destination = new File(directory, String.format("%s.json", prefix));
-        File temporary = File.createTempFile("temp_", ".tmp", directory);
+        // The reserved prefix lets startup recover an interrupted native write
+        // without treating arbitrary files placed by the application as disposable SDK output.
+        File temporary = File.createTempFile("bt-record-write-", ".tmp", directory);
         try {
             try (FileOutputStream output = new FileOutputStream(temporary)) {
                 output.write(data);

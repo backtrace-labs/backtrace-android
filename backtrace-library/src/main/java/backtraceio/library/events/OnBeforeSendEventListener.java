@@ -11,7 +11,12 @@ public interface OnBeforeSendEventListener {
      * A legacy database retains its original callback order.
      *
      * <p>The diagnostic attributes and the source report's attributes are separate.
-     * To remove a value from both stored documents, remove it from both maps. Attachment paths refer to files.
+     * To remove a value from both stored documents, remove it from both maps.
+     *
+     * <p>With built-in breadcrumb storage, a handled report proposes a snapshot of the breadcrumb log at capture time.
+     * Remove its attachment path or its {@code breadcrumbs.lastId} attribute in the listener to omit that history.
+     * The snapshot file is written after this callback accepts the report.
+     * Other attachment paths continue to refer to their original files.
      *
      * @param data the diagnostic report for this submission
      * @return the report to submit, or null to drop it when using prepared storage

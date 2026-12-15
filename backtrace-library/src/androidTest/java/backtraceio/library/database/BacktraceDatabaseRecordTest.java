@@ -3,7 +3,6 @@ package backtraceio.library.database;
 import static junit.framework.TestCase.assertEquals;
 import static junit.framework.TestCase.assertFalse;
 import static junit.framework.TestCase.assertTrue;
-import static junit.framework.TestCase.fail;
 
 import android.content.Context;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -16,15 +15,22 @@ import backtraceio.library.models.database.BacktraceDatabaseRecord;
 import backtraceio.library.models.database.BacktraceDatabaseSettings;
 import backtraceio.library.models.json.BacktraceReport;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class BacktraceDatabaseRecordTest {
+    @Rule
+    public TemporaryFolder files = new TemporaryFolder(
+            InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir());
+
     private Context context;
     private BacktraceDatabase database;
     private final String testMessage = "Example test string";
@@ -32,7 +38,7 @@ public class BacktraceDatabaseRecordTest {
     @Before
     public void setUp() {
         this.context = InstrumentationRegistry.getInstrumentation().getContext();
-        String dbPath = this.context.getFilesDir().getAbsolutePath();
+        String dbPath = files.getRoot().getAbsolutePath();
         BacktraceDatabaseSettings databaseSettings = new BacktraceDatabaseSettings(dbPath, RetryOrder.Queue);
         this.database = new BacktraceDatabase(this.context, databaseSettings);
     }
@@ -66,23 +72,16 @@ public class BacktraceDatabaseRecordTest {
     }
 
     @Test
-    public void saveAndGetRecordWithAttachments() {
+    public void saveAndGetRecordWithAttachments() throws IOException {
         // GIVEN
-        final String attachment0 = context.getFilesDir() + "/someFile.log";
-        final String attachment1 = context.getFilesDir() + "/someOtherFile.log";
+        final String attachment0 = files.newFile("someFile.log").getAbsolutePath();
+        final String attachment1 = files.newFile("someOtherFile.log").getAbsolutePath();
         final List<String> attachments = new ArrayList<String>() {
             {
                 add(attachment0);
                 add(attachment1);
             }
         };
-
-        try {
-            assertTrue(new File(attachment0).createNewFile());
-            assertTrue(new File(attachment1).createNewFile());
-        } catch (Exception ex) {
-            fail(ex.getMessage());
-        }
 
         final BacktraceReport report = new BacktraceReport(testMessage, attachments);
         final BacktraceData data = new BacktraceData.Builder(report)

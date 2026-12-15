@@ -28,14 +28,14 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
     /**
      * Which breadcrumb types are enabled?
      */
-    private EnumSet<BacktraceBreadcrumbType> enabledBreadcrumbTypes;
+    private volatile EnumSet<BacktraceBreadcrumbType> enabledBreadcrumbTypes;
 
     /**
      * Minimum severity level a breadcrumb must have to be recorded. Breadcrumbs with a level
      * below this threshold are dropped when the breadcrumb is added. Defaults to
      * {@link BacktraceBreadcrumbLevel#DEBUG} (records all levels).
      */
-    private BacktraceBreadcrumbLevel minBreadcrumbLevel = BacktraceBreadcrumbLevel.DEBUG;
+    private volatile BacktraceBreadcrumbLevel minBreadcrumbLevel = BacktraceBreadcrumbLevel.DEBUG;
 
     /**
      * The Backtrace BroadcastReceiver instance
@@ -55,7 +55,7 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
     /**
      * The Backtrace Breadcrumbs log manager
      */
-    private BacktraceBreadcrumbsLogManager backtraceBreadcrumbsLogManager;
+    private volatile BacktraceBreadcrumbsLogManager backtraceBreadcrumbsLogManager;
 
     private Context context;
 
@@ -63,7 +63,7 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
 
     String breadcrumbLogDirectory;
 
-    private static final String breadcrumbLogFileName = "bt-breadcrumbs-0";
+    private static final String breadcrumbLogFileName = BreadcrumbSnapshot.FILENAME;
 
     public BacktraceBreadcrumbs(String breadcrumbLogDirectory) {
         this.breadcrumbLogDirectory = breadcrumbLogDirectory;
@@ -197,7 +197,7 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
         return enabled;
     }
 
-    private boolean enableBreadcrumbs(
+    private synchronized boolean enableBreadcrumbs(
             EnumSet<BacktraceBreadcrumbType> breadcrumbTypesToEnable,
             int maxBreadcrumbLogSizeBytes,
             BacktraceBreadcrumbLevel minBreadcrumbLevel) {
@@ -211,7 +211,7 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
             }
         }
 
-        this.enabledBreadcrumbTypes = breadcrumbTypesToEnable;
+        this.enabledBreadcrumbTypes = breadcrumbTypesToEnable == null ? null : breadcrumbTypesToEnable.clone();
         this.minBreadcrumbLevel = minBreadcrumbLevel != null ? minBreadcrumbLevel : BacktraceBreadcrumbLevel.DEBUG;
         registerAutomaticBreadcrumbReceivers();
 
@@ -362,10 +362,8 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
             Map<String, Object> attributes,
             BacktraceBreadcrumbType type,
             BacktraceBreadcrumbLevel level) {
-        if (!this.isEnabled() || backtraceBreadcrumbsLogManager == null) {
-            return false;
-        }
-        if (!enabledBreadcrumbTypes.contains(type)) {
+        EnumSet<BacktraceBreadcrumbType> enabled = enabledBreadcrumbTypes;
+        if (enabled == null || !enabled.contains(type) || backtraceBreadcrumbsLogManager == null) {
             return false;
         }
         if (level == null) {
@@ -397,6 +395,24 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
 
         long lastBreadcrumbId = this.getCurrentBreadcrumbId();
         backtraceReport.attributes.put("breadcrumbs.lastId", lastBreadcrumbId);
+    }
+
+    /** Prepare managed-report breadcrumbs without changing native fault attachment registration. */
+    public BreadcrumbSnapshot snapshotForReport(BacktraceReport report) {
+        if (!isEnabled()) {
+            return null;
+        }
+        // The recognized basename belongs to the SDK, including on failure.
+        BreadcrumbSnapshot.removeReservedNames(report.attachmentPaths);
+        try {
+            BreadcrumbSnapshot snapshot = backtraceBreadcrumbsLogManager.snapshot(breadcrumbLogDirectory, report.uuid);
+            snapshot.attach(report);
+            return snapshot;
+        } catch (java.io.IOException | RuntimeException failure) {
+            BreadcrumbSnapshot.unavailable(report);
+            BacktraceLogger.w(LOG_TAG, "Breadcrumb snapshot unavailable");
+            return null;
+        }
     }
 
     /**
@@ -439,7 +455,8 @@ public class BacktraceBreadcrumbs implements Breadcrumbs {
      * @return true if breadcrumbs are enabled.
      */
     public boolean isEnabled() {
-        return enabledBreadcrumbTypes != null && !enabledBreadcrumbTypes.isEmpty();
+        EnumSet<BacktraceBreadcrumbType> enabled = enabledBreadcrumbTypes;
+        return enabled != null && !enabled.isEmpty();
     }
 
     public String getBreadcrumbLogPath() {

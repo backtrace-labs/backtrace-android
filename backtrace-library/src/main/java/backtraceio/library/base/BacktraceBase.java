@@ -4,6 +4,8 @@ import android.content.Context;
 import androidx.annotation.NonNull;
 import backtraceio.library.BacktraceCredentials;
 import backtraceio.library.BacktraceDatabase;
+import backtraceio.library.breadcrumbs.BacktraceBreadcrumbs;
+import backtraceio.library.breadcrumbs.BreadcrumbSnapshot;
 import backtraceio.library.common.CollectionUtils;
 import backtraceio.library.enums.BacktraceBreadcrumbLevel;
 import backtraceio.library.enums.BacktraceBreadcrumbType;
@@ -856,13 +858,27 @@ public class BacktraceBase implements Client {
         }
         PreparedDatabase storage = (PreparedDatabase) database;
         Breadcrumbs breadcrumbs = database.getBreadcrumbs();
+        BacktraceBreadcrumbs ownedBreadcrumbs =
+                database instanceof BacktraceDatabase && breadcrumbs instanceof BacktraceBreadcrumbs
+                        ? (BacktraceBreadcrumbs) breadcrumbs
+                        : null;
         // The transformer annotates exception reports with their trace and parent identifiers.
         for (BacktraceReport report :
                 reportExceptionTransformer.transformReportWithInnerExceptions(sourceReport.copyForSubmission())) {
-            if (breadcrumbs != null) {
-                breadcrumbs.processReportBreadcrumbs(report);
+            BreadcrumbSnapshot candidate = null;
+            boolean captureFailed = false;
+            if (ownedBreadcrumbs != null) {
+                addReportAttachments(report);
+                if (ownedBreadcrumbs.isEnabled()) {
+                    candidate = ownedBreadcrumbs.snapshotForReport(report);
+                    captureFailed = candidate == null;
+                }
+            } else {
+                if (breadcrumbs != null) {
+                    breadcrumbs.processReportBreadcrumbs(report);
+                }
+                addReportAttachments(report);
             }
-            addReportAttachments(report);
             BacktraceData accepted = report.toBacktraceData(context, attributes, isProguardEnabled);
             if (beforeSendEventListener != null) {
                 accepted = beforeSendEventListener.onEvent(accepted);
@@ -884,7 +900,19 @@ public class BacktraceBase implements Client {
                 }
                 continue;
             }
-            BacktraceDatabaseRecord record = storage.addPrepared(prepared);
+            if (ownedBreadcrumbs != null) {
+                BreadcrumbSnapshot.selectAfterFilter(prepared, candidate, captureFailed);
+            }
+            BacktraceDatabaseRecord record;
+            try {
+                record = storage.addPrepared(prepared);
+                if (prepared.pendingBreadcrumbs != null && (record == null || !record.ownsBreadcrumbSnapshot())) {
+                    prepared.pendingBreadcrumbs.unavailable(prepared);
+                }
+            } finally {
+                // Storage has consumed the capture bytes; transport only needs the owned file path.
+                prepared.pendingBreadcrumbs = null;
+            }
             backtraceApi.send(prepared, getDatabaseCallback(record, callback, true));
         }
     }
