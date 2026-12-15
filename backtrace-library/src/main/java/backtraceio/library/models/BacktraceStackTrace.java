@@ -56,7 +56,9 @@ public class BacktraceStackTrace {
         }
 
         for (StackTraceElement frame : frames) {
+            // A source filename alone cannot identify SDK-owned code.
             if (frame != null
+                    && frame.getClassName().startsWith("backtraceio.library.")
                     && frame.getFileName() != null
                     && frame.getFileName().startsWith("Backtrace")) {
                 BacktraceLogger.d(LOG_TAG, "Skipping frame because it comes from inside the Backtrace library");
