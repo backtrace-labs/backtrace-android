@@ -1,9 +1,13 @@
 package backtraceio.library.common;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.StructStat;
 import android.util.Log;
 import backtraceio.library.logger.BacktraceLogger;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -26,6 +30,15 @@ public class FileHelper {
         return absolutePath.substring(absolutePath.lastIndexOf("/") + 1);
     }
 
+    static boolean isValidAttachmentName(String name) {
+        for (int index = 0; index < name.length(); index++) {
+            if (Character.isISOControl(name.charAt(index))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /***
      * Remove from path list invalid paths like empty or incorrect paths or not existing files
      * @param context application context
@@ -34,25 +47,27 @@ public class FileHelper {
      */
     public static ArrayList<String> filterOutFiles(Context context, List<String> paths) {
         Set<String> result = new HashSet<>();
-        if (paths == null) {
+        if (paths == null || context == null) {
             return new ArrayList<>(result);
         }
         paths = new ArrayList<>(new HashSet<>(paths)); // get only unique elements
 
         for (String path : paths) {
-            if (isFilePathInvalid(path)) {
-                Log.e(LOG_TAG, String.format("Path for file %s is invalid", path));
+            if (path == null || path.isEmpty() || !isValidAttachmentName(getFileNameFromPath(path))) {
                 continue;
             }
-
-            if (!isPathToInternalStorage(context, path)) {
-                Log.d(LOG_TAG, String.format("Passed path is path to external storage %s", path));
-                if (!PermissionHelper.isPermissionForReadExternalStorageGranted(context)) {
-                    Log.e(LOG_TAG, "Permission READ_EXTERNAL_STORAGE is not granted.");
+            try {
+                File file = new File(path).getCanonicalFile();
+                if (!file.isFile() || !file.canRead()) {
                     continue;
                 }
+                if (isPathToInternalStorage(context, file)
+                        || PermissionHelper.isPermissionForReadExternalStorageGranted(context)) {
+                    result.add(path);
+                }
+            } catch (IOException | SecurityException ignored) {
+                BacktraceLogger.w(LOG_TAG, "Cannot verify attachment path");
             }
-            result.add(path);
         }
         return new ArrayList<>(result);
     }
@@ -80,15 +95,6 @@ public class FileHelper {
     }
 
     /***
-     * Check does file path is invalid, null, empty or file not exists
-     * @param filePath path to the file to be checked
-     * @return true if path is invalid
-     */
-    private static boolean isFilePathInvalid(String filePath) {
-        return filePath == null || filePath.isEmpty() || !isFileExists(filePath);
-    }
-
-    /***
      * Check does file exist
      * @param absoluteFilePath absolute path to the file to be checked
      * @return true if file exists
@@ -97,24 +103,46 @@ public class FileHelper {
         return new File(absoluteFilePath).exists();
     }
 
-    /***
-     * Check does path is path to application internal storage
-     * @param context application context
-     * @param path file path
-     * @return true if path is internal storage
-     */
-    private static boolean isPathToInternalStorage(Context context, String path) {
-        if (context == null || path == null) {
+    private static boolean isPathToInternalStorage(Context context, File canonicalFile) throws IOException {
+        String dataDir = context.getApplicationInfo().dataDir;
+        return isChildOf(canonicalFile, dataDir == null ? null : new File(dataDir))
+                || isChildOf(canonicalFile, context.getCacheDir())
+                || isChildOf(canonicalFile, context.getFilesDir());
+    }
+
+    private static boolean isChildOf(File canonicalFile, File root) throws IOException {
+        if (root == null) {
             return false;
         }
+        File canonicalRoot = root.getCanonicalFile();
+        for (File parent = canonicalFile.getParentFile(); parent != null; parent = parent.getParentFile()) {
+            if (canonicalRoot.equals(parent)) {
+                return true;
+            }
+        }
+        // Android can bind-mount one sandbox at both /data/data and /data/user/0.
+        // Canonical paths resolve symlinks, but the two mount names can remain distinct.
+        StructStat rootIdentity = statDirectory(canonicalRoot);
+        if (rootIdentity != null) {
+            for (File parent = canonicalFile.getParentFile(); parent != null; parent = parent.getParentFile()) {
+                StructStat parentIdentity = statDirectory(parent);
+                if (parentIdentity != null
+                        && parentIdentity.st_dev == rootIdentity.st_dev
+                        && parentIdentity.st_ino == rootIdentity.st_ino) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
-        String dataDir = context.getApplicationInfo().dataDir;
-        String cacheDir = context.getCacheDir().getAbsolutePath();
-        String filesDir = context.getFilesDir().getPath();
-        BacktraceLogger.d(
-                LOG_TAG, String.format("Passed path %s, Internal paths %s, %s, %s", path, dataDir, cacheDir, filesDir));
-
-        return path.startsWith(dataDir) || path.startsWith(cacheDir) || path.startsWith(filesDir);
+    private static StructStat statDirectory(File directory) {
+        try {
+            return Os.stat(directory.getPath());
+        } catch (ErrnoException ignored) {
+            // An inaccessible directory cannot establish app ownership.
+            return null;
+        }
     }
 
     public static String readFile(File file) {

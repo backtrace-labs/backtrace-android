@@ -61,17 +61,13 @@ class BacktraceReportSender {
             urlConnection.setRequestProperty("Connection", "Keep-Alive");
             urlConnection.setRequestProperty("Cache-Control", "no-cache");
 
-            urlConnection.setRequestProperty("Content-Type", MultiFormRequestHelper.getContentType());
+            MultiFormRequestHelper.Request body = new MultiFormRequestHelper.Request();
+            urlConnection.setRequestProperty("Content-Type", body.getContentType());
 
             BacktraceLogger.d(LOG_TAG, "HttpURLConnection successfully initialized");
-            DataOutputStream request = new DataOutputStream(urlConnection.getOutputStream());
-
-            MultiFormRequestHelper.addJson(request, json);
-            MultiFormRequestHelper.addFiles(request, attachments);
-            MultiFormRequestHelper.addEndOfRequest(request);
-
-            request.flush();
-            request.close();
+            try (DataOutputStream request = new DataOutputStream(urlConnection.getOutputStream())) {
+                body.writeTo(request, json, attachments);
+            }
 
             int statusCode = urlConnection.getResponseCode();
             BacktraceLogger.d(
