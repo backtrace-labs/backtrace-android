@@ -17,6 +17,7 @@ import backtraceio.library.interfaces.Breadcrumbs;
 import backtraceio.library.interfaces.Client;
 import backtraceio.library.interfaces.Database;
 import backtraceio.library.interfaces.Metrics;
+import backtraceio.library.interfaces.PreparedDatabase;
 import backtraceio.library.logger.BacktraceLogger;
 import backtraceio.library.models.BacktraceData;
 import backtraceio.library.models.BacktraceResult;
@@ -24,6 +25,7 @@ import backtraceio.library.models.database.BacktraceDatabaseRecord;
 import backtraceio.library.models.database.BacktraceDatabaseSettings;
 import backtraceio.library.models.json.BacktraceReport;
 import backtraceio.library.models.json.BacktraceStaticAttributes;
+import backtraceio.library.models.json.PreparedReportSnapshot;
 import backtraceio.library.models.types.BacktraceResultStatus;
 import backtraceio.library.services.BacktraceApi;
 import backtraceio.library.services.BacktraceMetrics;
@@ -32,6 +34,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Base Backtrace Android client
@@ -844,6 +847,49 @@ public class BacktraceBase implements Client {
      * @param sourceReport current BacktraceReport
      */
     public void send(BacktraceReport sourceReport, final OnServerResponseEventListener callback) {
+        if (sourceReport == null) {
+            return;
+        }
+        if (!(database instanceof PreparedDatabase) || !((PreparedDatabase) database).supportsPreparedReports()) {
+            sendWithLegacyDatabase(sourceReport, callback);
+            return;
+        }
+        PreparedDatabase storage = (PreparedDatabase) database;
+        Breadcrumbs breadcrumbs = database.getBreadcrumbs();
+        // The transformer annotates exception reports with their trace and parent identifiers.
+        for (BacktraceReport report :
+                reportExceptionTransformer.transformReportWithInnerExceptions(sourceReport.copyForSubmission())) {
+            if (breadcrumbs != null) {
+                breadcrumbs.processReportBreadcrumbs(report);
+            }
+            addReportAttachments(report);
+            BacktraceData accepted = report.toBacktraceData(context, attributes, isProguardEnabled);
+            if (beforeSendEventListener != null) {
+                accepted = beforeSendEventListener.onEvent(accepted);
+            }
+            if (accepted == null || accepted.getReport() == null) {
+                if (callback != null) {
+                    callback.onEvent(new BacktraceResult(report, "report_filtered", BacktraceResultStatus.ServerError));
+                }
+                continue;
+            }
+            BacktraceData prepared;
+            try {
+                prepared = PreparedReportSnapshot.copyOf(accepted);
+            } catch (RuntimeException failure) {
+                // A listener can supply a value that the SDK cannot serialize.
+                if (callback != null) {
+                    callback.onEvent(new BacktraceResult(
+                            report, "report_preparation_failed", BacktraceResultStatus.ServerError));
+                }
+                continue;
+            }
+            BacktraceDatabaseRecord record = storage.addPrepared(prepared);
+            backtraceApi.send(prepared, getDatabaseCallback(record, callback, true));
+        }
+    }
+
+    private void sendWithLegacyDatabase(BacktraceReport sourceReport, final OnServerResponseEventListener callback) {
         Breadcrumbs breadcrumbs = this.database.getBreadcrumbs();
         for (BacktraceReport report :
                 this.reportExceptionTransformer.transformReportWithInnerExceptions(sourceReport)) {
@@ -861,21 +907,31 @@ public class BacktraceBase implements Client {
                 backtraceData = this.beforeSendEventListener.onEvent(backtraceData);
             }
 
-            this.backtraceApi.send(backtraceData, this.getDatabaseCallback(record, callback));
+            this.backtraceApi.send(backtraceData, this.getDatabaseCallback(record, callback, false));
         }
     }
 
     private OnServerResponseEventListener getDatabaseCallback(
-            final BacktraceDatabaseRecord record, final OnServerResponseEventListener customCallback) {
+            final BacktraceDatabaseRecord record,
+            final OnServerResponseEventListener customCallback,
+            boolean prepared) {
         return new OnServerResponseEventListener() {
+            private final AtomicBoolean completed = new AtomicBoolean();
+
             @Override
             public void onEvent(BacktraceResult backtraceResult) {
-                if (record != null) {
-                    record.close();
+                if (!completed.compareAndSet(false, true)) {
+                    return;
                 }
-
-                if (backtraceResult != null && record != null && backtraceResult.status == BacktraceResultStatus.Ok) {
-                    database.delete(record);
+                if (record != null) {
+                    boolean delivered = backtraceResult != null && backtraceResult.status == BacktraceResultStatus.Ok;
+                    // Prepared records stay leased until deletion. Legacy stores expect close before delete.
+                    if (!delivered || !prepared) {
+                        record.close();
+                    }
+                    if (delivered) {
+                        database.delete(record);
+                    }
                 }
 
                 if (customCallback != null) {

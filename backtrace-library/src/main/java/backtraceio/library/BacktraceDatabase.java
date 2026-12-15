@@ -13,10 +13,10 @@ import backtraceio.library.enums.database.RetryBehavior;
 import backtraceio.library.events.OnServerResponseEventListener;
 import backtraceio.library.interfaces.Api;
 import backtraceio.library.interfaces.Breadcrumbs;
-import backtraceio.library.interfaces.Database;
 import backtraceio.library.interfaces.DatabaseContext;
 import backtraceio.library.interfaces.DatabaseFileContext;
 import backtraceio.library.interfaces.NativeCommunication;
+import backtraceio.library.interfaces.PreparedDatabase;
 import backtraceio.library.logger.BacktraceLogger;
 import backtraceio.library.models.BacktraceAttributeConsts;
 import backtraceio.library.models.BacktraceData;
@@ -42,7 +42,7 @@ import java.util.concurrent.CountDownLatch;
 /**
  * Backtrace Database
  */
-public class BacktraceDatabase implements Database {
+public class BacktraceDatabase implements PreparedDatabase {
 
     private static Timer _timer;
     private final transient String LOG_TAG = BacktraceDatabase.class.getSimpleName();
@@ -540,13 +540,24 @@ public class BacktraceDatabase implements Database {
             return null;
         }
 
-        boolean validationResult = this.validateDatabaseSize();
-        if (!validationResult) {
+        return addPrepared(backtraceReport.toBacktraceData(this._applicationContext, attributes, isProguardEnabled));
+    }
+
+    /**
+     * Existing subclasses may override add(report, attributes, isProguardEnabled).
+     * They keep that entry point until they explicitly opt into prepared storage by returning true here.
+     */
+    @Override
+    public boolean supportsPreparedReports() {
+        return getClass() == BacktraceDatabase.class;
+    }
+
+    @Override
+    public synchronized BacktraceDatabaseRecord addPrepared(BacktraceData prepared) {
+        if (!_enable || prepared == null || prepared.getReport() == null || !validateDatabaseSize()) {
             return null;
         }
-
-        BacktraceData data = backtraceReport.toBacktraceData(this._applicationContext, attributes, isProguardEnabled);
-        return backtraceDatabaseContext.add(data);
+        return backtraceDatabaseContext.add(prepared);
     }
 
     public Iterable<BacktraceDatabaseRecord> get() {
