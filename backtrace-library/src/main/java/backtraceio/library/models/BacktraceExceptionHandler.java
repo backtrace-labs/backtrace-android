@@ -26,8 +26,20 @@ public class BacktraceExceptionHandler implements Thread.UncaughtExceptionHandle
     private BacktraceExceptionHandler(BacktraceClient client) {
         BacktraceLogger.d(LOG_TAG, "BacktraceExceptionHandler initialization");
         this.client = client;
-        rootHandler = Thread.getDefaultUncaughtExceptionHandler();
+        rootHandler = rootHandlerOf(Thread.getDefaultUncaughtExceptionHandler());
         Thread.setDefaultUncaughtExceptionHandler(this);
+    }
+
+    /**
+     * Enabling again, for example from an Activity that is recreated after a rotation,
+     * has to replace the Backtrace handler that is already installed.
+     * Chaining to it would report the same uncaught exception once per call.
+     */
+    private static Thread.UncaughtExceptionHandler rootHandlerOf(Thread.UncaughtExceptionHandler installed) {
+        if (installed instanceof BacktraceExceptionHandler) {
+            return ((BacktraceExceptionHandler) installed).rootHandler;
+        }
+        return installed;
     }
 
     public static void setCustomAttributes(Map<String, Object> attributes) {
@@ -35,7 +47,9 @@ public class BacktraceExceptionHandler implements Thread.UncaughtExceptionHandle
     }
 
     /**
-     * Enable catching unexpected exceptions by BacktraceClient
+     * Enable catching unexpected exceptions by BacktraceClient.
+     * Calling it again replaces the client that was enabled before:
+     * an uncaught exception is reported once, by the client passed to the latest call.
      *
      * @param client current Backtrace client instance
      *               which will be used to send information about exception
