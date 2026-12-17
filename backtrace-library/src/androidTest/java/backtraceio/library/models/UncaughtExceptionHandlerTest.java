@@ -17,9 +17,12 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.jodah.concurrentunit.Waiter;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -27,6 +30,7 @@ public class UncaughtExceptionHandlerTest {
 
     private Context context;
     private BacktraceCredentials credentials;
+    private Thread.UncaughtExceptionHandler handlerBeforeTest;
 
     private static void setRootHandler(
             Thread.UncaughtExceptionHandler customRootHandler, Thread.UncaughtExceptionHandler newRootHandler) {
@@ -54,6 +58,12 @@ public class UncaughtExceptionHandlerTest {
     public void setUp() {
         context = InstrumentationRegistry.getInstrumentation().getContext();
         credentials = new BacktraceCredentials("https://example-endpoint.com/", "");
+        handlerBeforeTest = Thread.getDefaultUncaughtExceptionHandler();
+    }
+
+    @After
+    public void tearDown() {
+        Thread.setDefaultUncaughtExceptionHandler(handlerBeforeTest);
     }
 
     @Test()
@@ -222,5 +232,48 @@ public class UncaughtExceptionHandlerTest {
                 BacktraceAttributeConsts.UnhandledExceptionAttributeType, outerException.attributes.get("error.type"));
         assertEquals(
                 BacktraceAttributeConsts.UnhandledExceptionAttributeType, innerException.attributes.get("error.type"));
+    }
+
+    @Test
+    public void testEnablingTwiceReportsUncaughtExceptionOnce() throws InterruptedException {
+        // GIVEN
+        final CountDownLatch rootHandlerCalled = new CountDownLatch(1);
+        final AtomicInteger rootHandlerCalls = new AtomicInteger();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            rootHandlerCalls.incrementAndGet();
+            rootHandlerCalled.countDown();
+        });
+
+        final AtomicInteger firstClientReports = new AtomicInteger();
+        final BacktraceClient firstClient = new BacktraceClient(context, credentials);
+        firstClient.setOnRequestHandler(data -> {
+            firstClientReports.incrementAndGet();
+            return new BacktraceResult(data.getReport(), data.getReport().message, BacktraceResultStatus.Ok);
+        });
+
+        final AtomicInteger secondClientReports = new AtomicInteger();
+        final BacktraceClient secondClient = new BacktraceClient(context, credentials);
+        secondClient.setOnRequestHandler(data -> {
+            secondClientReports.incrementAndGet();
+            return new BacktraceResult(data.getReport(), data.getReport().message, BacktraceResultStatus.Ok);
+        });
+
+        // An Activity that is recreated runs its Backtrace setup again in the same process.
+        BacktraceExceptionHandler.enable(firstClient);
+        BacktraceExceptionHandler.enable(secondClient);
+        final Thread.UncaughtExceptionHandler handler = Thread.getDefaultUncaughtExceptionHandler();
+
+        // WHEN
+        final Thread crashingThread = new Thread(
+                () -> handler.uncaughtException(Thread.currentThread(), new IllegalStateException("Test message")));
+        crashingThread.start();
+
+        // WAIT FOR THE EXCEPTION TO REACH THE HANDLER THAT WAS INSTALLED BEFORE BACKTRACE
+        assertTrue(rootHandlerCalled.await(5, TimeUnit.SECONDS));
+
+        // THEN
+        assertEquals(0, firstClientReports.get());
+        assertEquals(1, secondClientReports.get());
+        assertEquals(1, rootHandlerCalls.get());
     }
 }
