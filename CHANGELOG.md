@@ -1,5 +1,19 @@
 # Backtrace Android Release Notes
 
+## Version 3.16.0
+Improvements
+- Native: Updated the bundled OpenSSL from 1.1.1o to 3.5.10 (LTS) through Crashpad v0.3.1. Native crash uploads over TLS 1.3 now offer the hybrid post-quantum key exchange `X25519MLKEM768`. (#242)
+- Native: `libbacktrace-native.so` no longer exports OpenSSL symbols. (#242)
+- Native: Minidump uploads now send a `Host` header, and failed uploads are logged. (#242)
+
+Bugfixes
+- Fixed an uncaught exception being reported once for every `BacktraceExceptionHandler.enable(...)` call in the process, for example twice after an Activity that sets Backtrace up was recreated. (#243)
+
+Upgrade notes
+- `libbacktrace-native.so` grows by 2-17% depending on ABI. (#242)
+- Uploads to Backtrace-hosted endpoints are not affected. For native crash uploads, a self-hosted server can no longer be reached if it presents a DSA or SHA-1-signed certificate, or only offers Camellia, ARIA, SEED or IDEA cipher suites. (#242)
+- Calling `BacktraceExceptionHandler.enable(...)` again now replaces the client enabled before. Uncaught exceptions are reported only by the client passed to the latest call. (#243)
+
 ## Version 3.15.1
 Bugfixes
 - Fixed failed report saves leaving temporary files behind and adding incomplete records to the database retry queue. (#235)
