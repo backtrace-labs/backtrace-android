@@ -162,3 +162,29 @@ dependencies {
 afterEvaluate {
     preBuild.dependsOn(":gson:shadowJar")
 }
+
+// A later publication invocation can rerun artifact producers.
+// Check the actual publication AAR after those dependencies, immediately before Maven staging.
+// For release versions the pinned Maven plugin uploads that staging directory only after a successful build, a failed check therefore prevents that upload.
+def btNativeVerifier = rootProject.file('scripts/verify_native_debug_symbols.py')
+def btNativeSymbols = rootProject.file('example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip')
+def btNativeManifest = rootProject.file('example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip.manifest.json')
+def btNativePublishRoot = rootProject.projectDir
+tasks.withType(org.gradle.api.publish.maven.tasks.PublishToMavenRepository).configureEach { publishTask ->
+    if (publishTask.name.endsWith('ToMavenCentralRepository')) {
+        publishTask.doFirst {
+            def aarArtifacts = publishTask.publication.artifacts.findAll { it.extension == 'aar' && !it.classifier }
+            if (aarArtifacts.size() != 1) {
+                throw new GradleException('Expected exactly one SDK AAR in the Maven publication')
+            }
+            def command = ['python3', btNativeVerifier.absolutePath,
+                '--aar', aarArtifacts[0].file.absolutePath,
+                '--symbols', btNativeSymbols.absolutePath,
+                '--check-manifest', btNativeManifest.absolutePath]
+            def process = new ProcessBuilder(command).directory(btNativePublishRoot).inheritIO().start()
+            if (process.waitFor() != 0) {
+                throw new GradleException('Maven publication inputs differ from verified native symbols')
+            }
+        }
+    }
+}

@@ -54,6 +54,11 @@ add_library(# Sets the name of the library.
 
 target_compile_features(backtrace-native PRIVATE cxx_std_17)
 
+# Keep source lines for the SDK-owned JNI entry points in the pre-strip output.
+# Release optimization stays selected by Gradle: publishing uses the matching FULL symbol companion.
+# This does not add debug data to imported dependencies.
+target_compile_options(backtrace-native PRIVATE -g)
+
 # Android 15 & later: make every LOAD segment 16 KB-aligned so the .so files
 # can work on kernels that use 16 KB pages. Has zero impact on 4 KB devices.
 if (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64")

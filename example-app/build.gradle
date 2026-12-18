@@ -36,8 +36,12 @@ android {
 
     buildTypes {
         release {
+            ndk { debugSymbolLevel = 'FULL' }
             minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            ndk { debugSymbolLevel = 'FULL' }
         }
     }
 

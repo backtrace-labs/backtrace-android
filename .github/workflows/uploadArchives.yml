@@ -54,13 +54,34 @@ jobs:
    - name: Grant execute permission for gradlew
      run: chmod +x gradlew
 
-   - name: Build and upload
-     run: ./gradlew build publishAllPublicationsToMavenCentralRepository
+   - name: Build release artifacts
+     run: ./gradlew build
+
+   - name: Verify full release symbols
+     run: |
+       BT_LLVM_BIN="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+       python3 scripts/verify_native_debug_symbols.py \
+         --aar backtrace-library/build/outputs/aar/backtrace-library-release.aar \
+         --symbols example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip \
+         --readelf "$BT_LLVM_BIN/llvm-readelf" \
+         --nm "$BT_LLVM_BIN/llvm-nm" \
+         --addr2line "$BT_LLVM_BIN/llvm-addr2line" \
+         --output example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip.manifest.json
+
+   - name: Publish with artifact digest guard
+     run: ./gradlew --no-configuration-cache publishAllPublicationsToMavenCentralRepository
+
+   - name: Recheck release symbol upload inputs
+     run: |
+       python3 scripts/verify_native_debug_symbols.py \
+         --aar backtrace-library/build/outputs/aar/backtrace-library-release.aar \
+         --symbols example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip \
+         --check-manifest example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip.manifest.json
 
    - uses: xresloader/upload-to-github-release@7c5757a90c0bcf0c0e1741da8f2abd7b85e675d0 # v1.6.2
      env:
        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
      with:
-       file: "example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip;example-app/build/outputs/apk/debug/example-app-debug.apk"
+       file: "example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip;example-app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip.manifest.json;example-app/build/outputs/apk/debug/example-app-debug.apk"
        draft: true
        verbose: env.ACTIONS_STEP_DEBUG
