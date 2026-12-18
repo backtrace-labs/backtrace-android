@@ -5,146 +5,125 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.UUID;
 
-/***
- * Helper class for building multipart/form-data request
- */
+/** Builds multipart/form-data reports and streams file attachments. */
 public class MultiFormRequestHelper {
-    private static final transient String LOG_TAG = MultiFormRequestHelper.class.getSimpleName();
-
-    private static final String BOUNDARY = "*****";
+    private static final String LOG_TAG = MultiFormRequestHelper.class.getSimpleName();
     private static final String CRLF = "\r\n";
-    private static final String TWO_HYPHENS = "--";
-    private static final String ENCODING = "utf-8";
+    // The original static API has no request identity.
+    // Its header and independently written parts must agree even when callers interleave requests or switch threads.
+    private static final Request LEGACY_REQUEST = new Request();
 
-    /**
-     * Get Content-Type of request
-     *
-     * @return string with content type and information about boundary
-     */
+    /** Each HTTP report owns one immutable boundary from header construction through the closing delimiter. */
+    public static final class Request {
+        private final String boundary = "backtrace-" + UUID.randomUUID();
+
+        public String getContentType() {
+            return "multipart/form-data;boundary=" + boundary;
+        }
+
+        public void writeTo(OutputStream output, String json, List<String> attachments) throws IOException {
+            if (output == null) {
+                BacktraceLogger.w(LOG_TAG, "Output stream is null");
+                return;
+            }
+            writeJson(output, json);
+            writeFiles(output, attachments);
+            finish(output);
+        }
+
+        private void writeJson(OutputStream output, String json) throws IOException {
+            if (BacktraceStringHelper.isNullOrEmpty(json) || output == null) {
+                BacktraceLogger.w(LOG_TAG, "JSON or output stream is empty");
+                return;
+            }
+            startPart(output, "upload_file");
+            writeText(output, CRLF);
+            writeText(output, json);
+            writeText(output, CRLF);
+        }
+
+        private void writeFiles(OutputStream output, List<String> attachments) throws IOException {
+            if (attachments == null || output == null) {
+                BacktraceLogger.w(LOG_TAG, "Attachments or output stream is null");
+                return;
+            }
+            for (String path : attachments) {
+                if (path == null) {
+                    BacktraceLogger.w(LOG_TAG, "Attachment path is null");
+                    continue;
+                }
+                String name = FileHelper.getFileNameFromPath(path);
+                String type = URLConnection.guessContentTypeFromName(name);
+                startPart(output, "attachment_" + name);
+                writeText(output, "Content-Type: " + (type == null ? "application/octet-stream" : type) + CRLF + CRLF);
+                streamFile(output, path);
+                writeText(output, CRLF);
+            }
+        }
+
+        private void startPart(OutputStream output, String name) throws IOException {
+            if (!FileHelper.isValidAttachmentName(name)) {
+                throw new IOException("Invalid control character in attachment name");
+            }
+            StringBuilder quoted = new StringBuilder(name.length());
+            for (int i = 0; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (c == '"' || c == '\\') {
+                    quoted.append('\\');
+                }
+                quoted.append(c);
+            }
+            name = quoted.toString();
+            writeText(output, "--" + boundary + CRLF);
+            writeText(output, "Content-Disposition: form-data; name=\"" + name + "\";filename=\"" + name + "\"" + CRLF);
+        }
+
+        private void finish(OutputStream output) throws IOException {
+            if (output == null) {
+                BacktraceLogger.w(LOG_TAG, "Output stream is null");
+                return;
+            }
+            writeText(output, "--" + boundary + "--" + CRLF);
+        }
+    }
+
+    private static void writeText(OutputStream output, String text) throws IOException {
+        output.write(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Content type for multipart bodies assembled with the legacy static methods. */
     public static String getContentType() {
-        return "multipart/form-data;boundary=" + MultiFormRequestHelper.BOUNDARY;
+        return LEGACY_REQUEST.getContentType();
     }
 
-    /**
-     * Write to output data stream string which ending the request
-     *
-     * @param outputStream output data stream
-     * @throws IOException
-     */
     public static void addEndOfRequest(OutputStream outputStream) throws IOException {
-        if (outputStream == null) {
-            BacktraceLogger.w(LOG_TAG, "Output stream is null");
-            return;
-        }
-
-        outputStream.write((MultiFormRequestHelper.TWO_HYPHENS
-                        + MultiFormRequestHelper.BOUNDARY
-                        + MultiFormRequestHelper.TWO_HYPHENS
-                        + MultiFormRequestHelper.CRLF)
-                .getBytes());
+        LEGACY_REQUEST.finish(outputStream);
     }
 
-    /**
-     * Write JSON string to output data steam
-     *
-     * @param outputStream output data stream
-     * @param json         JSON string with BacktraceData object
-     * @throws IOException
-     */
     public static void addJson(OutputStream outputStream, String json) throws IOException {
-        if (BacktraceStringHelper.isNullOrEmpty(json)) {
-            BacktraceLogger.w(LOG_TAG, "JSON is null or empty");
-            return;
-        }
-
-        if (outputStream == null) {
-            BacktraceLogger.w(LOG_TAG, "Output stream is null");
-            return;
-        }
-
-        outputStream.write(
-                (MultiFormRequestHelper.TWO_HYPHENS + MultiFormRequestHelper.BOUNDARY + MultiFormRequestHelper.CRLF)
-                        .getBytes());
-        outputStream.write((MultiFormRequestHelper.getFileInfo("upload_file")).getBytes());
-        outputStream.write((MultiFormRequestHelper.CRLF).getBytes());
-
-        byte[] bytes = json.getBytes(ENCODING);
-        outputStream.write(bytes);
-        outputStream.write((MultiFormRequestHelper.CRLF).getBytes());
+        LEGACY_REQUEST.writeJson(outputStream, json);
     }
 
-    /***
-     * Write files data to outputStream
-     * @param outputStream output data stream
-     * @param attachments list of paths to files
-     * @throws IOException
-     */
     public static void addFiles(OutputStream outputStream, List<String> attachments) throws IOException {
-        if (attachments == null || outputStream == null) {
-            BacktraceLogger.w(LOG_TAG, "Attachments or output stream is null");
-            return;
-        }
-
-        for (String fileAbsolutePath : attachments) {
-            addFile(outputStream, fileAbsolutePath);
-        }
+        LEGACY_REQUEST.writeFiles(outputStream, attachments);
     }
 
-    /***
-     * Write single file in multiform data format to outputStream
-     * @param outputStream output data stream
-     * @param absolutePath file absolute path
-     * @throws IOException
-     */
-    private static void addFile(OutputStream outputStream, String absolutePath) throws IOException {
-        if (absolutePath == null || outputStream == null) {
-            BacktraceLogger.w(LOG_TAG, "Absolute path or output stream is null");
-            return;
-        }
-
-        String fileContentType = URLConnection.guessContentTypeFromName(FileHelper.getFileNameFromPath(absolutePath));
-
-        outputStream.write(
-                (MultiFormRequestHelper.TWO_HYPHENS + MultiFormRequestHelper.BOUNDARY + MultiFormRequestHelper.CRLF)
-                        .getBytes());
-        outputStream.write(
-                (MultiFormRequestHelper.getFileInfo("attachment_" + FileHelper.getFileNameFromPath(absolutePath)))
-                        .getBytes());
-        outputStream.write(("Content-Type: " + fileContentType + MultiFormRequestHelper.CRLF).getBytes());
-        outputStream.write((MultiFormRequestHelper.CRLF).getBytes());
-        streamFile(outputStream, absolutePath);
-        outputStream.write((MultiFormRequestHelper.CRLF).getBytes());
-    }
-
-    /***
-     * Write file content to output data stream
-     * @param outputStream output data stream
-     * @param absolutePath absolute path to file
-     * @throws IOException
-     */
+    /** Copy one file to a caller-owned stream. */
     public static void streamFile(OutputStream outputStream, String absolutePath) throws IOException {
         if (outputStream == null || absolutePath == null) {
             BacktraceLogger.w(LOG_TAG, "Absolute path or output stream is null");
             return;
         }
-        FileInputStream fis = new FileInputStream(absolutePath);
-        byte[] b = new byte[4096];
-        int c;
-        while ((c = fis.read(b)) != -1) {
-            outputStream.write(b, 0, c);
+        try (FileInputStream input = new FileInputStream(absolutePath)) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                outputStream.write(buffer, 0, count);
+            }
         }
-    }
-
-    /***
-     * Get string with information about file like content-disposition, name and filename
-     * @param fileName filename with extension
-     * @return string with file information for multiform data
-     */
-    private static String getFileInfo(String fileName) {
-        return "Content-Disposition: form-data; name=\"" + fileName
-                + "\";filename=\"" + fileName
-                + "\"" + MultiFormRequestHelper.CRLF;
     }
 }
